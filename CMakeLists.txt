@@ -18,9 +18,12 @@ if(DEFINED ENV{ENABLE_AGNOCAST} AND "$ENV{ENABLE_AGNOCAST}" STREQUAL "1")
   # USE_AGNOCAST_ENABLED is PUBLIC because it picks which Node class this library compiles into
   # itself, and consumers must see the same one.
   target_compile_definitions(nebula_core_ros PUBLIC USE_AGNOCAST_ENABLED)
-  # glog is for the executables nebula_agnocast_wrapper_register_node() generates, which install
-  # a failure signal handler; this library is what carries it to them.
-  target_link_libraries(nebula_core_ros PUBLIC agnocastlib::agnocast glog::glog)
+  # glog is only for the executables nebula_agnocast_wrapper_register_node() generates, which
+  # install a failure signal handler, so the macro links it into them. It is not linked here, where
+  # it would reach every consumer: glog's target also links libunwind (glog 0.4, Ubuntu 22.04), and
+  # a consumer's calls to _Unwind_Resume can then bind to it while exceptions are raised through
+  # libgcc_s. Mixing the two aborts the process.
+  target_link_libraries(nebula_core_ros PUBLIC agnocastlib::agnocast)
 endif()
 
 target_include_directories(
@@ -31,7 +34,7 @@ target_link_libraries(
   nebula_core_ros PUBLIC rclcpp::rclcpp nebula_core_common::nebula_core_common
                          rosbag2_storage::rosbag2_storage Boost::headers)
 
-ament_target_dependencies(nebula_core_ros PUBLIC sensor_msgs)
+target_link_libraries(nebula_core_ros PUBLIC ${sensor_msgs_TARGETS})
 
 install(
   TARGETS nebula_core_ros
@@ -52,6 +55,10 @@ if(BUILD_TESTING)
   target_include_directories(test_single_consumer_processor PRIVATE include)
   target_link_libraries(test_single_consumer_processor
                         nebula_core_common::nebula_core_common rcpputils::rcpputils)
+
+  ament_add_gtest(test_severity_latch test/test_severity_latch.cpp)
+  target_link_libraries(test_severity_latch nebula_core_ros
+                        diagnostic_updater::diagnostic_updater)
 endif()
 
 ament_export_include_directories("include/${PROJECT_NAME}")

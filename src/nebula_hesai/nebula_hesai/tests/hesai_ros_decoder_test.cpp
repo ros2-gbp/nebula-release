@@ -8,7 +8,6 @@
 #include <nebula_hesai_common/hesai_common.hpp>
 #include <rclcpp/serialization.hpp>
 #include <rclcpp/serialized_message.hpp>
-#include <rcpputils/filesystem_helper.hpp>
 #include <rosbag2_cpp/reader.hpp>
 #include <rosbag2_cpp/readers/sequential_reader.hpp>
 #include <rosbag2_storage/storage_options.hpp>
@@ -50,7 +49,9 @@ HesaiRosDecoderTest::HesaiRosDecoderTest(
   sensor_cfg_ptr_ = std::make_shared<drivers::HesaiSensorConfiguration>(sensor_configuration);
 
   RCLCPP_INFO_STREAM(this->get_logger(), this->get_name() << ". Driver ");
-  if (sensor_configuration.sensor_model == drivers::SensorModel::HESAI_PANDARAT128) {
+  if (
+    sensor_configuration.sensor_model == drivers::SensorModel::HESAI_PANDARAT128 ||
+    sensor_configuration.sensor_model == drivers::SensorModel::HESAI_AT128P) {
     correction_cfg_ptr_ = std::make_shared<drivers::HesaiCorrection>(correction_configuration);
     wrapper_status_ = InitializeDriver(
       std::const_pointer_cast<drivers::SensorConfigurationBase>(sensor_cfg_ptr_),
@@ -124,7 +125,9 @@ Status HesaiRosDecoderTest::GetParameters(
     return Status::INVALID_CALIBRATION_FILE;
   }
 
-  if (sensor_configuration.sensor_model == drivers::SensorModel::HESAI_PANDARAT128) {
+  if (
+    sensor_configuration.sensor_model == drivers::SensorModel::HESAI_PANDARAT128 ||
+    sensor_configuration.sensor_model == drivers::SensorModel::HESAI_AT128P) {
     auto cal_status =
       correction_configuration.load_from_file(sensor_configuration.calibration_path);
     if (cal_status != Status::OK) {
@@ -165,7 +168,7 @@ void HesaiRosDecoderTest::read_bag(
   }
   target_topic_name = std::regex_replace(target_topic_name, std::regex("/"), "_");
 
-  rcpputils::fs::path bag_dir(params_.bag_path);
+  std::filesystem::path bag_dir(params_.bag_path);
 
   storage_options.uri = params_.bag_path;
   storage_options.storage_id = params_.storage_id;

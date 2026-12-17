@@ -39,6 +39,11 @@ using nlohmann::json;
 
 namespace
 {
+// TcpSocket::receive() allocates a buffer of the requested size on each call, so an unchecked
+// 32-bit length field could allocate up to 4 GiB. The largest response seen is the AT128
+// calibration at about 47 kB; the rest is a few kB.
+constexpr size_t g_ptc_max_payload_bytes = 1024 * 1024;
+
 uint8_t effective_sensor_ptp_profile(const HesaiSensorConfiguration & config)
 {
   auto desired_profile = static_cast<uint8_t>(config.ptp_profile);
@@ -155,11 +160,22 @@ HesaiHwInterface::ptc_cmd_result_t HesaiHwInterface::send_receive(
       return ptc_error_t{g_tcp_error_timeout, 0};
     }
 
+    if (
+      header_bytes[0] != g_ptc_command_header_high || header_bytes[1] != g_ptc_command_header_low) {
+      tcp_socket_.reset();
+      return ptc_error_t{g_tcp_error_invalid_header, 0};
+    }
+
     ptc_error_t error_code;
     error_code.ptc_error_code = header_bytes[3];
 
     size_t payload_len =
       (header_bytes[4] << 24) | (header_bytes[5] << 16) | (header_bytes[6] << 8) | header_bytes[7];
+
+    if (payload_len > g_ptc_max_payload_bytes) {
+      tcp_socket_.reset();
+      return ptc_error_t{g_tcp_error_payload_too_large, 0};
+    }
 
     if (header_bytes[2] != command_id) {
       error_code.error_flags |= g_tcp_error_unrelated_response;
@@ -409,6 +425,10 @@ std::shared_ptr<HesaiInventoryBase> HesaiHwInterface::get_inventory()
       auto lidar_config = check_size_and_parse<HesaiInventory_AT128::Internal>(response);
       return std::make_shared<HesaiInventory_AT128>(lidar_config);
     }
+    case SensorModel::HESAI_AT128P: {
+      auto lidar_config = check_size_and_parse<HesaiInventory_AT128P::Internal>(response);
+      return std::make_shared<HesaiInventory_AT128P>(lidar_config);
+    }
     case SensorModel::HESAI_PANDAR128_E4X: {
       auto lidar_config = check_size_and_parse<HesaiInventory_OT128::Internal>(response);
       return std::make_shared<HesaiInventory_OT128>(lidar_config);
@@ -433,7 +453,8 @@ std::shared_ptr<HesaiConfigBase> HesaiHwInterface::get_config()
       return std::make_shared<HesaiConfig_XT_40P_64_QT128>(lidar_config);
     }
     case SensorModel::HESAI_PANDAR128_E4X:
-    case SensorModel::HESAI_PANDARAT128: {
+    case SensorModel::HESAI_PANDARAT128:
+    case SensorModel::HESAI_AT128P: {
       auto lidar_config = check_size_and_parse<HesaiConfig_OT128_AT128::Internal>(response);
       return std::make_shared<HesaiConfig_OT128_AT128>(lidar_config);
     }
@@ -459,7 +480,8 @@ std::shared_ptr<HesaiLidarStatusBase> HesaiHwInterface::get_lidar_status()
       auto hesai_lidarstatus = check_size_and_parse<HesaiLidarStatusOT128::Internal>(response);
       return std::make_shared<HesaiLidarStatusOT128>(hesai_lidarstatus);
     }
-    case SensorModel::HESAI_PANDARAT128: {
+    case SensorModel::HESAI_PANDARAT128:
+    case SensorModel::HESAI_AT128P: {
       auto hesai_lidarstatus = check_size_and_parse<HesaiLidarStatusAT128::Internal>(response);
       return std::make_shared<HesaiLidarStatusAT128>(hesai_lidarstatus);
     }
@@ -574,7 +596,9 @@ Status HesaiHwInterface::set_control_port(
 
 Status HesaiHwInterface::set_lidar_range(int method, std::vector<unsigned char> data)
 {
-  if (sensor_configuration_->sensor_model == SensorModel::HESAI_PANDARAT128) {
+  if (
+    sensor_configuration_->sensor_model == SensorModel::HESAI_PANDARAT128 ||
+    sensor_configuration_->sensor_model == SensorModel::HESAI_AT128P) {
     return Status::SENSOR_CONFIG_ERROR;
   }
   // 0 - for all channels : 5-1 bytes
@@ -593,6 +617,7 @@ Status HesaiHwInterface::set_lidar_range(int start_ddeg, int end_ddeg)
 {
   if (
     sensor_configuration_->sensor_model == SensorModel::HESAI_PANDARAT128 ||
+    sensor_configuration_->sensor_model == SensorModel::HESAI_AT128P ||
     sensor_configuration_->sensor_model == SensorModel::HESAI_PANDAR64) {
     return Status::SENSOR_CONFIG_ERROR;
   }
@@ -617,6 +642,7 @@ HesaiLidarRangeAll HesaiHwInterface::get_lidar_range()
 {
   if (
     sensor_configuration_->sensor_model == SensorModel::HESAI_PANDARAT128 ||
+    sensor_configuration_->sensor_model == SensorModel::HESAI_AT128P ||
     sensor_configuration_->sensor_model == SensorModel::HESAI_PANDAR64) {
     throw std::runtime_error("Not supported on this sensor");
   }
@@ -701,7 +727,9 @@ bool HesaiHwInterface::get_up_close_blockage_detection()
 Status HesaiHwInterface::check_and_set_lidar_range(
   const HesaiCalibrationConfigurationBase & calibration)
 {
-  if (sensor_configuration_->sensor_model == SensorModel::HESAI_PANDARAT128) {
+  if (
+    sensor_configuration_->sensor_model == SensorModel::HESAI_PANDARAT128 ||
+    sensor_configuration_->sensor_model == SensorModel::HESAI_AT128P) {
     return Status::SENSOR_CONFIG_ERROR;
   }
 
@@ -765,6 +793,7 @@ Status HesaiHwInterface::set_ptp_config(
     bool is_new_gen =
       (sensor_configuration_->sensor_model == SensorModel::HESAI_PANDARQT128 ||
        sensor_configuration_->sensor_model == SensorModel::HESAI_PANDARAT128 ||
+       sensor_configuration_->sensor_model == SensorModel::HESAI_AT128P ||
        sensor_configuration_->sensor_model == SensorModel::HESAI_PANDAR128_E4X);
 
     if (is_new_gen) {
@@ -1183,9 +1212,7 @@ HesaiStatus HesaiHwInterface::check_and_set_config(
       g_ptp_sync_interval, g_ptp_log_min_delay_interval);
   }
 
-  if (
-    sensor_configuration->sensor_model == SensorModel::HESAI_PANDAR128_E3X ||
-    sensor_configuration->sensor_model == SensorModel::HESAI_PANDAR128_E4X) {
+  if (sensor_configuration->sensor_model == SensorModel::HESAI_PANDAR128_E4X) {
     auto hires_currently_enabled = get_high_resolution_mode();
 
     if (hires_currently_enabled != sensor_configuration->hires_mode) {
@@ -1290,6 +1317,7 @@ HesaiStatus HesaiHwInterface::check_and_set_config()
 
   if (
     sensor_configuration_->sensor_model == SensorModel::HESAI_PANDARAT128 ||
+    sensor_configuration_->sensor_model == SensorModel::HESAI_AT128P ||
     sensor_configuration_->sensor_model == SensorModel::HESAI_PANDAR64) {
     return Status::OK;
   }
@@ -1320,6 +1348,8 @@ std::string HesaiHwInterface::pretty_print_ptc_error(ptc_error_t error_code)
   if (error_code.error_flags & g_tcp_error_unexpected_payload) s += "Unexpected payload; ";
   if (error_code.error_flags & g_tcp_error_timeout) s += "Timeout; ";
   if (error_code.error_flags & g_tcp_error_incomplete_response) s += "Incomplete response; ";
+  if (error_code.error_flags & g_tcp_error_invalid_header) s += "Invalid header; ";
+  if (error_code.error_flags & g_tcp_error_payload_too_large) s += "Payload too large; ";
   if (error_code.ptc_error_code)
     s += "PTC Error Code: " + std::to_string(error_code.ptc_error_code);
   return s;
@@ -1376,11 +1406,10 @@ int HesaiHwInterface::nebula_model_to_hesai_model_no(nebula::drivers::SensorMode
       return 32;
     case SensorModel::HESAI_PANDARXT32M:
       return 38;
-    case SensorModel::HESAI_PANDAR128_E3X:  // check required
-      return 40;
     case SensorModel::HESAI_PANDAR128_E4X:  // OT128
       return 42;
     case SensorModel::HESAI_PANDARAT128:
+    case SensorModel::HESAI_AT128P:  // reports 0 in its inventory, see HesaiInventory_AT128P
       return 48;
     // All other vendors and unknown sensors
     default:

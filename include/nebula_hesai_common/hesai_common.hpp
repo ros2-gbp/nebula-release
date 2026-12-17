@@ -25,6 +25,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -620,7 +621,6 @@ inline ReturnMode return_mode_from_string_hesai(
     case SensorModel::HESAI_PANDARXT16:
     case SensorModel::HESAI_PANDARXT32:
     case SensorModel::HESAI_PANDARXT32M:
-    case SensorModel::HESAI_PANDAR128_E3X:
     case SensorModel::HESAI_PANDAR128_E4X:
     case SensorModel::HESAI_PANDARQT128:
       if (return_mode == "Last") return ReturnMode::LAST;
@@ -644,6 +644,14 @@ inline ReturnMode return_mode_from_string_hesai(
       if (return_mode == "Dual" || return_mode == "LastStrongest")
         return ReturnMode::DUAL_LAST_STRONGEST;
       break;
+    case SensorModel::HESAI_AT128P:
+      if (return_mode == "Last") return ReturnMode::LAST;
+      if (return_mode == "Strongest") return ReturnMode::STRONGEST;
+      if (return_mode == "Dual" || return_mode == "LastStrongest")
+        return ReturnMode::DUAL_LAST_STRONGEST;
+      if (return_mode == "First") return ReturnMode::FIRST;
+      if (return_mode == "FirstStrongest") return ReturnMode::DUAL_FIRST_STRONGEST;
+      break;
     default:
       throw std::runtime_error("Unsupported sensor model: " + util::to_string(sensor_model));
   }
@@ -662,9 +670,9 @@ inline ReturnMode return_mode_from_int_hesai(
     case SensorModel::HESAI_PANDARXT16:
     case SensorModel::HESAI_PANDARXT32:
     case SensorModel::HESAI_PANDARXT32M:
-    case SensorModel::HESAI_PANDAR128_E3X:
     case SensorModel::HESAI_PANDAR128_E4X:
     case SensorModel::HESAI_PANDARQT128:
+    case SensorModel::HESAI_AT128P:
       if (return_mode == 0) return ReturnMode::LAST;
       if (return_mode == 1) return ReturnMode::STRONGEST;
       if (return_mode == 2) return ReturnMode::DUAL_LAST_STRONGEST;
@@ -702,9 +710,9 @@ inline int int_from_return_mode_hesai(
     case SensorModel::HESAI_PANDARXT16:
     case SensorModel::HESAI_PANDARXT32:
     case SensorModel::HESAI_PANDARXT32M:
-    case SensorModel::HESAI_PANDAR128_E3X:
     case SensorModel::HESAI_PANDAR128_E4X:
     case SensorModel::HESAI_PANDARQT128:
+    case SensorModel::HESAI_AT128P:
       if (return_mode == ReturnMode::LAST) return 0;
       if (return_mode == ReturnMode::STRONGEST) return 1;
       if (return_mode == ReturnMode::DUAL || return_mode == ReturnMode::DUAL_LAST_STRONGEST)
@@ -754,8 +762,9 @@ inline bool supports_lidar_monitor(const SensorModel & sensor_model)
 inline uint8_t get_scans_per_rotation(const SensorModel & sensor_model)
 {
   switch (sensor_model) {
-    // The AT128 rotates a three-sided polygon mirror and outputs one scan per mirror face
+    // The AT128 and AT128P rotate a three-sided polygon mirror and output one scan per mirror face
     case SensorModel::HESAI_PANDARAT128:
+    case SensorModel::HESAI_AT128P:
       return 3;
     default:
       return 1;
@@ -777,7 +786,6 @@ inline double get_scan_rate_hz(const SensorModel & sensor_model, uint16_t rotati
 inline bool supports_functional_safety(const SensorModel & sensor_model)
 {
   switch (sensor_model) {
-    case SensorModel::HESAI_PANDAR128_E3X:
     case SensorModel::HESAI_PANDAR128_E4X:
     case SensorModel::HESAI_PANDARQT128:
       return true;
@@ -797,7 +805,7 @@ inline bool supports_packet_loss_detection(const SensorModel & sensor_model)
     case SensorModel::HESAI_PANDAR40M:
     case SensorModel::HESAI_PANDARQT128:
     case SensorModel::HESAI_PANDARAT128:
-    case SensorModel::HESAI_PANDAR128_E3X:
+    case SensorModel::HESAI_AT128P:
     case SensorModel::HESAI_PANDAR128_E4X:
       return true;
     default:
@@ -823,6 +831,31 @@ inline bool supports_blockage_mask(const SensorModel & sensor_model)
     default:
       return false;
   }
+}
+
+/// @brief Whether the sensor model's angles are corrected with a correction file
+/// (HesaiCorrection) instead of a calibration file (HesaiCalibrationConfiguration)
+inline bool uses_correction_file(const SensorModel & sensor_model)
+{
+  return sensor_model == SensorModel::HESAI_PANDARAT128 ||
+         sensor_model == SensorModel::HESAI_AT128P;
+}
+
+/// @brief The parameter that holds the path of the sensor model's calibration data
+inline std::string calibration_parameter_name(const SensorModel & sensor_model)
+{
+  return uses_correction_file(sensor_model) ? "correction_file" : "calibration_file";
+}
+
+/// @brief Empty calibration data of the type that the sensor model uses, to be loaded from a file
+/// or from bytes
+inline std::shared_ptr<HesaiCalibrationConfigurationBase> make_calibration(
+  const SensorModel & sensor_model)
+{
+  if (uses_correction_file(sensor_model)) {
+    return std::make_shared<HesaiCorrection>();
+  }
+  return std::make_shared<HesaiCalibrationConfiguration>();
 }
 
 }  // namespace drivers

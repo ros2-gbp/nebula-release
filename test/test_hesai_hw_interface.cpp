@@ -120,6 +120,9 @@ public:
   uint16_t get_tcp_port() const { return tcp_port_; }
   uint16_t get_http_port() const { return http_port_; }
 
+  void inject_bad_magic_once() { bad_magic_once_ = true; }
+  void inject_oversized_length_once() { oversized_length_once_ = true; }
+
 private:
   void handle_tcp_client(int client)
   {
@@ -189,6 +192,16 @@ private:
         std::copy(response_payload.begin(), response_payload.end(), response.begin() + 8);
       }
 
+      if (bad_magic_once_.exchange(false)) {
+        response[0] = static_cast<uint8_t>(~nebula::drivers::g_ptc_command_header_high);
+      }
+
+      if (oversized_length_once_.exchange(false)) {
+        response.resize(8);
+        response[4] = 0x10;  // 256 MiB
+        response[5] = response[6] = response[7] = 0;
+      }
+
       send(client, response.data(), response.size(), 0);
     }
   }
@@ -217,6 +230,8 @@ private:
   uint16_t tcp_port_;
   uint16_t http_port_;
   std::atomic_bool running_;
+  std::atomic_bool bad_magic_once_{false};
+  std::atomic_bool oversized_length_once_{false};
   std::thread tcp_thread_;
   std::thread http_thread_;
 };
@@ -325,6 +340,63 @@ TEST_F(TestHesaiHwInterface, TestXT32Commands)
   EXPECT_NE(hw_interface_->get_config(), nullptr);
   EXPECT_NE(hw_interface_->get_lidar_status(), nullptr);
   EXPECT_NO_THROW(hw_interface_->get_lidar_monitor());
+}
+
+TEST_F(TestHesaiHwInterface, TestAT128PCommands)
+{
+  auto config = std::make_shared<nebula::drivers::HesaiSensorConfiguration>();
+  config->sensor_model = nebula::drivers::SensorModel::HESAI_AT128P;
+  config->sensor_ip = "127.0.0.1";
+  config->host_ip = "127.0.0.1";
+  config->data_port = 2368;
+  config->udp_socket_receive_buffer_size_bytes = 1024 * 1024;
+
+  hw_interface_->set_sensor_configuration(config);
+  hw_interface_->set_target_model(config->sensor_model);
+  EXPECT_EQ(hw_interface_->initialize_tcp_socket(), nebula::Status::OK);
+
+  // The AT128P rejects the lidar range commands, like the AT128
+  EXPECT_EQ(hw_interface_->set_lidar_range(40, 320), nebula::Status::SENSOR_CONFIG_ERROR);
+  EXPECT_THROW(hw_interface_->get_lidar_range(), std::runtime_error);
+
+  auto inventory = hw_interface_->get_inventory();
+  ASSERT_NE(inventory, nullptr);
+  EXPECT_EQ(inventory->model_number(), nebula::HesaiInventory_AT128P::g_model_number);
+  EXPECT_NE(hw_interface_->get_config(), nullptr);
+  EXPECT_NE(hw_interface_->get_lidar_status(), nullptr);
+
+  // Unlike the AT128, the AT128P answers lidar monitor requests via PTC
+  EXPECT_FALSE(hw_interface_->use_http_get_lidar_monitor());
+  EXPECT_NO_THROW(hw_interface_->get_lidar_monitor());
+}
+
+TEST(TestHesaiInventoryAT128P, ParsesPartNumberLayout)
+{
+  using nebula::HesaiInventory_AT128P;
+  // Size of the AT128P inventory response
+  static_assert(sizeof(HesaiInventory_AT128P::Internal) == 216);
+
+  HesaiInventory_AT128P::Internal raw{};
+  const std::string sn = "AT128P-TEST-SN-01";
+  const std::string pn = "AT128P-TEST-PN";
+  const std::string date = "2000-01-01";
+  const std::string sw_ver = "1.2.3";
+  std::copy(sn.begin(), sn.end(), raw.sn);
+  std::copy(pn.begin(), pn.end(), raw.pn);
+  std::copy(date.begin(), date.end(), raw.date_of_manufacture);
+  std::copy(sw_ver.begin(), sw_ver.end(), raw.sw_ver);
+  raw.product_model = 0;  // the AT128P reports 0 here
+  raw.num_of_lines = 128;
+
+  HesaiInventory_AT128P inventory(raw);
+  EXPECT_EQ(inventory.model_number(), HesaiInventory_AT128P::g_model_number);
+
+  auto json = inventory.to_json();
+  EXPECT_EQ(json["sn"], sn);
+  EXPECT_EQ(json["date_of_manufacture"], date);
+  EXPECT_EQ(json["sw_ver"], sw_ver);
+  EXPECT_EQ(json["pn"], pn);
+  EXPECT_EQ(json["num_of_lines"], 128);
 }
 
 TEST_F(TestHesaiHwInterface, TestHTTPMethods)
@@ -440,6 +512,56 @@ TEST_F(TestHesaiHwInterface, TestCheckAndSetLidarRange)
   MockHesaiCalibration calib;
   // This will call the getter, calculate FoV, and then call set_lidar_range
   EXPECT_EQ(hw_interface_->check_and_set_lidar_range(calib), nebula::Status::OK);
+}
+
+TEST_F(TestHesaiHwInterface, TestBadMagicReturnsInvalidHeader)
+{
+  mock_sensor_->inject_bad_magic_once();
+
+  std::string error;
+  try {
+    (void)hw_interface_->get_lidar_calibration_string();
+  } catch (const std::runtime_error & e) {
+    error = e.what();
+  }
+  EXPECT_NE(error.find("Invalid header"), std::string::npos) << error;
+  EXPECT_EQ(error.find("Timeout"), std::string::npos) << error;
+
+  // The socket was reset, so the next command reconnects and succeeds
+  EXPECT_EQ(hw_interface_->get_lidar_calibration_string(), "mock_calibration_data");
+}
+
+TEST_F(TestHesaiHwInterface, TestOversizedLengthReturnsPayloadTooLarge)
+{
+  mock_sensor_->inject_oversized_length_once();
+
+  std::string error;
+  try {
+    (void)hw_interface_->get_lidar_calibration_string();
+  } catch (const std::runtime_error & e) {
+    error = e.what();
+  }
+  EXPECT_NE(error.find("Payload too large"), std::string::npos) << error;
+  EXPECT_EQ(error.find("Timeout"), std::string::npos) << error;
+
+  // The socket was reset, so the next command reconnects and succeeds
+  EXPECT_EQ(hw_interface_->get_lidar_calibration_string(), "mock_calibration_data");
+}
+
+TEST(TestHesaiConfigResponse, SyncAngleIsReportedInDegreesIndependentOfTheSyncFlag)
+{
+  nebula::HesaiConfig_OT128_AT128::Internal raw{};
+  raw.sync = 1;
+  // Sensors report the angle in units of 0.01 deg (90 deg is 9000 on the wire)
+  raw.sync_angle = 9000;
+  EXPECT_EQ(nebula::HesaiConfig_OT128_AT128(raw).to_json()["sync_angle"], "90.000000 deg");
+
+  // The angle is its own field: it must not be derived from the on/off flag
+  raw.sync = 0;
+  EXPECT_EQ(nebula::HesaiConfig_OT128_AT128(raw).to_json()["sync_angle"], "90.000000 deg");
+
+  raw.sync_angle = 35999;
+  EXPECT_EQ(nebula::HesaiConfig_OT128_AT128(raw).to_json()["sync_angle"], "359.990000 deg");
 }
 
 int main(int argc, char * argv[])

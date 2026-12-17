@@ -1,0 +1,12 @@
+Source: ros-humble-nebula-py
+Section: misc
+Priority: optional
+Maintainer: "David Wong" <david.wong@tier4.jp>
+Build-Depends: debhelper (>= 9.0.0), python3-dev, python3-pytest <!nocheck>, ros-humble-ament-cmake-pytest <!nocheck>, ros-humble-ament-cmake-python, ros-humble-ament-lint-auto <!nocheck>, ros-humble-autoware-cmake, ros-humble-nebula-core-common, ros-humble-nebula-core-ros, ros-humble-nebula-hesai <!nocheck>, ros-humble-nebula-hesai-common, ros-humble-nebula-hesai-decoders, ros-humble-nebula-msgs, ros-humble-pandar-msgs, ros-humble-pybind11-vendor, ros-humble-rclcpp, ros-humble-ros-environment, ros-humble-rosbag2-py <!nocheck>, ros-humble-rosbag2-storage-default-plugins <!nocheck>, ros-humble-sensor-msgs, ros-humble-ros-workspace
+Homepage: https://index.ros.org/p/nebula_py/#humble
+Standards-Version: 3.9.2
+
+Package: ros-humble-nebula-py
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}, python3-dev, python3-numpy, python3-yaml, ros-humble-ament-index-python, ros-humble-nebula-core-common, ros-humble-nebula-core-ros, ros-humble-nebula-hesai-common, ros-humble-nebula-hesai-decoders, ros-humble-nebula-msgs, ros-humble-pandar-msgs, ros-humble-pybind11-vendor, ros-humble-rclcpp, ros-humble-rclpy, ros-humble-sensor-msgs, ros-humble-ros-workspace
+Description: Python bindings for decoding recorded sensor data with Nebula, without a ROS 2 node

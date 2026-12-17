@@ -8,8 +8,8 @@
 #include <nebula_core_common/util/rate_limiter.hpp>
 #include <nebula_core_common/util/stopwatch.hpp>
 #include <nebula_core_common/util/string_conversions.hpp>
-#include <nebula_core_decoders/angles.hpp>
 #include <nebula_hesai_common/hesai_common.hpp>
+#include <nebula_hesai_decoders/hesai_decoder_settings.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -90,14 +90,11 @@ HesaiRosWrapper::HesaiRosWrapper(const rclcpp::NodeOptions & options)
 
   bool lidar_range_supported =
     sensor_cfg_ptr_->sensor_model != drivers::SensorModel::HESAI_PANDARAT128 &&
+    sensor_cfg_ptr_->sensor_model != drivers::SensorModel::HESAI_AT128P &&
     sensor_cfg_ptr_->sensor_model != drivers::SensorModel::HESAI_PANDAR64;
 
   if (hw_interface_wrapper_ && !use_udp_only && lidar_range_supported) {
-    auto status =
-      hw_interface_wrapper_->hw_interface()->check_and_set_lidar_range(*calibration_result.value());
-    if (status != Status::OK) {
-      throw std::runtime_error("Could not set sensor FoV: " + util::to_string(status));
-    }
+    hw_interface_wrapper_->configure_lidar_range(*calibration_result.value());
   }
 
   decoder_wrapper_.emplace(
@@ -176,7 +173,9 @@ nebula::Status HesaiRosWrapper::declare_and_get_sensor_config_params()
 
   {
     rcl_interfaces::msg::ParameterDescriptor descriptor = param_read_write();
-    if (config.sensor_model == drivers::SensorModel::HESAI_PANDARAT128) {
+    if (
+      config.sensor_model == drivers::SensorModel::HESAI_PANDARAT128 ||
+      config.sensor_model == drivers::SensorModel::HESAI_AT128P) {
       descriptor.integer_range = int_range(30, 150, 1);
     } else {
       descriptor.integer_range = int_range(0, 359, 1);
@@ -189,16 +188,16 @@ nebula::Status HesaiRosWrapper::declare_and_get_sensor_config_params()
   config.packet_mtu_size = declare_parameter<uint16_t>("packet_mtu_size", param_read_only());
 
   config.hires_mode = false;
-  if (
-    config.sensor_model == drivers::SensorModel::HESAI_PANDAR128_E4X ||
-    config.sensor_model == drivers::SensorModel::HESAI_PANDAR128_E3X) {
+  if (config.sensor_model == drivers::SensorModel::HESAI_PANDAR128_E4X) {
     config.hires_mode = this->declare_parameter<bool>("hires_mode", param_read_write());
   }
 
   {
     rcl_interfaces::msg::ParameterDescriptor descriptor = param_read_write();
     RCLCPP_DEBUG_STREAM(get_logger(), config.sensor_model);
-    if (config.sensor_model == nebula::drivers::SensorModel::HESAI_PANDARAT128) {
+    if (
+      config.sensor_model == nebula::drivers::SensorModel::HESAI_PANDARAT128 ||
+      config.sensor_model == nebula::drivers::SensorModel::HESAI_AT128P) {
       descriptor.additional_constraints = "200, 400";
       descriptor.integer_range = int_range(200, 400, 200);
     } else {
@@ -225,7 +224,7 @@ nebula::Status HesaiRosWrapper::declare_and_get_sensor_config_params()
       declare_parameter<double>("dual_return_distance_threshold", descriptor);
   }
 
-  std::string calibration_parameter_name = get_calibration_parameter_name(config.sensor_model);
+  std::string calibration_parameter_name = drivers::calibration_parameter_name(config.sensor_model);
   config.calibration_path =
     declare_parameter<std::string>(calibration_parameter_name, param_read_write());
   config.calibration_download_enabled =
@@ -358,31 +357,10 @@ Status HesaiRosWrapper::validate_and_set_config(
     RCLCPP_ERROR(get_logger(), "Invalid PTP Switch Type Provided. Please use 'tsn' or 'non_tsn'");
     return Status::SENSOR_CONFIG_ERROR;
   }
-  if (!drivers::angle_is_between<double>(
-        new_config->cloud_min_angle, new_config->cloud_max_angle, new_config->cut_angle)) {
-    RCLCPP_ERROR(get_logger(), "Cannot cut scan outside of the FoV.");
-    return Status::SENSOR_CONFIG_ERROR;
-  }
 
-  bool fov_is_360 = new_config->cloud_min_angle == 0 && new_config->cloud_max_angle == 360;
-  if (!fov_is_360 && new_config->cut_angle == new_config->cloud_min_angle) {
-    RCLCPP_ERROR(
-      get_logger(), "Cannot cut scan right at the start of the FoV. Cut at the end instead.");
-    return Status::SENSOR_CONFIG_ERROR;
-  }
-
-  // Handling cutting at 360deg (as opposed to 0deg) for a full 360deg FoV requires a special case
-  // in the cutting logic. Thus, require the user to cut at 0deg.
-  if (fov_is_360 && new_config->cut_angle == 360) {
-    RCLCPP_ERROR(get_logger(), "Cannot cut a 360deg FoV at 360deg. Cut at 0deg instead.");
-    return Status::SENSOR_CONFIG_ERROR;
-  }
-
-  if (
-    new_config->downsample_mask_path &&
-    !std::filesystem::exists(new_config->downsample_mask_path.value())) {
-    RCLCPP_ERROR_STREAM(
-      get_logger(), "Downsample mask not found: " << new_config->downsample_mask_path.value());
+  const auto decoder_settings_validation = drivers::validate_decoder_settings(*new_config);
+  if (!decoder_settings_validation.has_value()) {
+    RCLCPP_ERROR_STREAM(get_logger(), decoder_settings_validation.error());
     return Status::SENSOR_CONFIG_ERROR;
   }
 
@@ -481,7 +459,7 @@ rcl_interfaces::msg::SetParametersResult HesaiRosWrapper::on_parameter_change(
 
   std::string return_mode{};
   std::string calibration_parameter_name =
-    get_calibration_parameter_name(sensor_cfg_ptr_->sensor_model);
+    drivers::calibration_parameter_name(sensor_cfg_ptr_->sensor_model);
   std::string downsample_mask_path = new_cfg.downsample_mask_path.value_or("");
 
   int64_t blockage_mask_horizontal_bin_size_mdeg = 0;
@@ -574,7 +552,8 @@ rcl_interfaces::msg::SetParametersResult HesaiRosWrapper::on_parameter_change(
 
   if (
     new_calibration_ptr && hw_interface_wrapper_ &&
-    sensor_cfg_ptr_->sensor_model != drivers::SensorModel::HESAI_PANDARAT128) {
+    sensor_cfg_ptr_->sensor_model != drivers::SensorModel::HESAI_PANDARAT128 &&
+    sensor_cfg_ptr_->sensor_model != drivers::SensorModel::HESAI_AT128P) {
     auto status =
       hw_interface_wrapper_->hw_interface()->check_and_set_lidar_range(*new_calibration_ptr);
     if (status != Status::OK) {
@@ -620,26 +599,11 @@ void HesaiRosWrapper::receive_cloud_packet_callback(
   }
 }
 
-std::string HesaiRosWrapper::get_calibration_parameter_name(drivers::SensorModel model) const
-{
-  if (model == drivers::SensorModel::HESAI_PANDARAT128) {
-    return "correction_file";
-  }
-
-  return "calibration_file";
-}
-
 HesaiRosWrapper::get_calibration_result_t HesaiRosWrapper::get_calibration_data(
   const std::string & calibration_file_path, bool ignore_others)
 {
-  std::shared_ptr<drivers::HesaiCalibrationConfigurationBase> calib;
+  auto calib = drivers::make_calibration(sensor_cfg_ptr_->sensor_model);
   const auto & logger = get_logger();
-
-  if (sensor_cfg_ptr_->sensor_model == drivers::SensorModel::HESAI_PANDARAT128) {
-    calib = std::make_shared<drivers::HesaiCorrection>();
-  } else {
-    calib = std::make_shared<drivers::HesaiCalibrationConfiguration>();
-  }
 
   std::filesystem::path calibration_from_sensor_path{calibration_file_path};
   calibration_from_sensor_path = calibration_from_sensor_path.replace_extension(
